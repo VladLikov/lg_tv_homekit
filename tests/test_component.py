@@ -16,7 +16,8 @@ from homeassistant.components.homekit.type_media_players import TelevisionMediaP
 from pyhap.loader import get_loader
 
 from custom_components.lg_tv_homekit import CONFIG_SCHEMA, async_setup
-import custom_components.lg_tv_homekit as integration
+from custom_components.lg_tv_homekit.compatibility import unsupported_method
+from pyhap.service import Service
 
 CONFIG = {
     "lg_tv_homekit": {
@@ -212,12 +213,60 @@ async def test_stop_and_other_tv(env):
 
 
 @pytest.mark.asyncio
-async def test_version_guard(tmp_path, monkeypatch):
+@pytest.mark.parametrize("existing", [None, object()])
+async def test_registry_missing_or_owned_by_another_extension(
+    tmp_path, monkeypatch, existing
+):
     hass = HomeAssistant(str(tmp_path))
-    original = TYPES["TelevisionMediaPlayer"]
-    monkeypatch.setattr(integration, "HA_VERSION", "2099.1.0")
+    if existing is None:
+        monkeypatch.delitem(TYPES, "TelevisionMediaPlayer")
+    else:
+        monkeypatch.setitem(TYPES, "TelevisionMediaPlayer", existing)
     assert not await async_setup(hass, CONFIG)
-    assert TYPES["TelevisionMediaPlayer"] is original
+    assert TYPES.get("TelevisionMediaPlayer") is existing
+
+
+@pytest.mark.asyncio
+async def test_incompatible_hap_call_keeps_standard_tv(tmp_path, monkeypatch, caplog):
+    hass = HomeAssistant(str(tmp_path))
+    monkeypatch.setattr(Service, "configure_char", lambda self, name: None)
+    assert not await async_setup(hass, CONFIG)
+    assert TYPES["TelevisionMediaPlayer"] is TelevisionMediaPlayer
+    assert "configure_char" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env", [{"show_inputs": False}], indirect=True)
+async def test_incomplete_light_restores_stock_tv_and_inputs(env, monkeypatch):
+    hass, _, calls, driver = env
+    # Fail after the optional service has been attached to the candidate TV.
+    configure = Service.configure_char
+
+    def without_brightness(service, name, *args, **kwargs):
+        if name == "Brightness":
+            raise KeyError(name)
+        return configure(service, name, *args, **kwargs)
+
+    monkeypatch.setattr(Service, "configure_char", without_brightness)
+    args = (hass, driver, "LG TV", "media_player.tv", 1, {})
+    accessory = TYPES["TelevisionMediaPlayer"](*args)
+    assert type(accessory) is TelevisionMediaPlayer
+    stock = TelevisionMediaPlayer(*args)
+    try:
+        assert accessory.to_HAP() == stock.to_HAP()
+        assert accessory.sources == ["Apple", "PS5", "YouTube"]
+        accessory.set_input_source(1)
+        await drain(hass)
+        assert calls == [
+            (
+                "media_player",
+                "select_source",
+                {"entity_id": "media_player.tv", "source": "PS5"},
+            )
+        ]
+    finally:
+        accessory.async_stop()
+        stock.async_stop()
 
 
 @pytest.mark.asyncio
@@ -291,15 +340,23 @@ async def test_filter_inputs_and_avoid_fake_selection(env):
     assert acc.char_input_source.value == 999999
 
 
-def test_compatibility_rejects_changed_contract():
-    from custom_components.lg_tv_homekit.compatibility import compatible
-
-    class Changed(TelevisionMediaPlayer):
+def test_runtime_contract_detects_changed_tv_methods():
+    class ExtraArgument(TelevisionMediaPlayer):
         def set_input_source(self, value, extra):
             pass
 
-    assert not compatible("2026.9.1", "5.0.0", Changed)
-    assert not compatible("2026.9.1", "6.0.0", TelevisionMediaPlayer)
+    class AsyncRun(TelevisionMediaPlayer):
+        async def run(self):
+            pass
+
+    class KeywordOnly(TelevisionMediaPlayer):
+        def set_input_source(self, *, value):
+            pass
+
+    assert unsupported_method(TelevisionMediaPlayer) is None
+    assert unsupported_method(ExtraArgument) == "set_input_source"
+    assert unsupported_method(AsyncRun) == "run"
+    assert unsupported_method(KeywordOnly) == "set_input_source"
 
 
 @pytest.mark.asyncio
